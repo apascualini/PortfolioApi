@@ -3,6 +3,7 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using PortfolioApi.Data;
 using PortfolioApi.DTOs;
+using PortfolioApi.Services;
 using System.Security.Claims;
 
 namespace PortfolioApi.Controllers;
@@ -12,6 +13,8 @@ namespace PortfolioApi.Controllers;
 public class OrdersController : ControllerBase
 {
     private readonly AppDbContext _context;
+
+    private readonly EmailService _emailService;
 
     private static readonly HashSet<string> ValidStatuses = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -24,9 +27,10 @@ public class OrdersController : ControllerBase
         "Cancelled"
     };
 
-    public OrdersController(AppDbContext context)
+    public OrdersController(AppDbContext context, EmailService emailService)
     {
         _context = context;
+        _emailService = emailService;
     }
 
     // GET: api/orders?status=Approved&search=perez&page=1&pageSize=20
@@ -173,8 +177,14 @@ public class OrdersController : ControllerBase
             }
         }
 
+        bool justShipped = matchedStatus == "Shipped" && order.Status != "Shipped";
         order.Status = matchedStatus;
         await _context.SaveChangesAsync();
+
+        if (justShipped)
+        {
+            await _emailService.SendOrderShippedEmailAsync(order);
+        }
 
         return Ok(new { id = order.Id, status = order.Status });
     }

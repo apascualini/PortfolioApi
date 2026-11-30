@@ -29,6 +29,7 @@ builder.Services.AddCors(options =>
     });
 });
 
+builder.Services.AddScoped<PortfolioApi.Services.EmailService>();
 builder.Services.AddHttpClient();
 
 var jwtKey = builder.Configuration["Jwt:Key"] 

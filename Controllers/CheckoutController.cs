@@ -9,6 +9,7 @@ using Microsoft.EntityFrameworkCore;
 using PortfolioApi.Data;
 using PortfolioApi.DTOs;
 using PortfolioApi.Models;
+using PortfolioApi.Services;
 
 namespace PortfolioApi.Controllers;
 
@@ -21,16 +22,20 @@ public class CheckoutController : ControllerBase
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly ILogger<CheckoutController> _logger;
 
+    private readonly EmailService _emailService;
+
     public CheckoutController(
         AppDbContext context,
         IConfiguration config,
         IHttpClientFactory httpClientFactory,
-        ILogger<CheckoutController> logger)
+        ILogger<CheckoutController> logger,
+        EmailService emailService)
     {
         _context = context;
         _config = config;
         _httpClientFactory = httpClientFactory;
         _logger = logger;
+        _emailService = emailService;
     }
 
     // POST: api/checkout
@@ -273,6 +278,7 @@ public class CheckoutController : ControllerBase
 
             var order = await _context.Orders
                 .Include(o => o.Items)
+                .ThenInclude(i => i.Product)
                 .FirstOrDefaultAsync(o => o.Id == orderId);
 
             if (order is null || order.Status == "Approved")
@@ -287,6 +293,8 @@ public class CheckoutController : ControllerBase
                 order.MercadoPagoPaymentId = payIdProp.GetString();
             }
 
+            bool processedOrPaid = false;
+
             if (status is "processed" or "paid")
             {
                 order.Status = "Approved";
@@ -299,6 +307,7 @@ public class CheckoutController : ControllerBase
                         product.Stock = Math.Max(0, product.Stock - item.Quantity);
                     }
                 }
+                processedOrPaid = true;
             }
             else if (status is "failed" or "canceled" or "expired")
             {
@@ -307,6 +316,12 @@ public class CheckoutController : ControllerBase
 
             await _context.SaveChangesAsync();
             await transaction.CommitAsync();
+
+            if (processedOrPaid)
+            {
+                // Disparar email de confirmación al comprador
+                await _emailService.SendOrderApprovedEmailAsync(order);
+            }
         }
         catch (Exception ex)
         {
