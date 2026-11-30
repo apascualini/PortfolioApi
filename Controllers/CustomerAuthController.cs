@@ -119,29 +119,26 @@ public class CustomerAuthController : ControllerBase
         customer.OtpExpiresAt = DateTime.UtcNow.AddMinutes(10);
         await _context.SaveChangesAsync();
 
-         // Enviar email vía Gmail SMTP gratuito
-        var smtpEmail = _config["Smtp:Email"];
-        var smtpPassword = _config["Smtp:Password"];
-        var storeName = _config["Smtp:FromName"] ?? "Mi Tienda";
+        // Enviar email vía Brevo HTTP API (puerto 443 - funciona en Render Free sin dominio propio)
+        var brevoApiKey = _config["Brevo:ApiKey"];
+        var senderEmail = _config["Brevo:SenderEmail"] ?? "pascualini@gmail.com";
+        var storeName = _config["Brevo:SenderName"] ?? "Mi Tienda";
 
-        if (!string.IsNullOrEmpty(smtpEmail) && !string.IsNullOrEmpty(smtpPassword))
+        if (!string.IsNullOrEmpty(brevoApiKey))
         {
             try
             {
-                // Concatenamos el host para evitar recortes al copiar y pegar
-                var smtpHost = string.Concat("smtp.", "gmail.com");
+                var client = _httpClientFactory.CreateClient();
+                var url = string.Concat("https://", "api.", "brevo.com", "/v3/smtp/email");
 
-                using var smtp = new SmtpClient(smtpHost, 587)
+                using var req = new HttpRequestMessage(HttpMethod.Post, url);
+                req.Headers.Add("api-key", brevoApiKey);
+                req.Content = new StringContent(JsonSerializer.Serialize(new
                 {
-                    Credentials = new NetworkCredential(smtpEmail, smtpPassword),
-                    EnableSsl = true
-                };
-
-                using var mail = new MailMessage
-                {
-                    From = new MailAddress(smtpEmail, storeName),
-                    Subject = $"Tu código de acceso: {code}",
-                    Body = $@"
+                    sender = new { name = storeName, email = senderEmail },
+                    to = new[] { new { email = email, name = customer.FullName } },
+                    subject = $"Tu código de acceso: {code}",
+                    htmlContent = $@"
                         <div style='font-family: Arial, sans-serif; max-width: 480px; margin: 0 auto; padding: 20px; border: 1px solid #e2e8f0; border-radius: 12px;'>
                             <h2 style='color: #0f172a; margin-top: 0;'>Código de verificación</h2>
                             <p style='color: #475569;'>Hola <strong>{customer.FullName}</strong>,</p>
@@ -149,23 +146,27 @@ public class CustomerAuthController : ControllerBase
                             <div style='background: #f1f5f9; padding: 16px; text-align: center; border-radius: 8px; margin: 20px 0;'>
                                 <span style='font-size: 28px; font-weight: bold; letter-spacing: 6px; color: #4f46e5;'>{code}</span>
                             </div>
-                            <p style='font-size: 12px; color: #94a3b8;'>Este código vence en 10 minutos. Si no solicitaste este ingreso, ignorá este correo.</p>
-                        </div>",
-                    IsBodyHtml = true
-                };
-                mail.To.Add(email);
+                            <p style='font-size: 12px; color: #94a3b8;'>Este código vence en 10 minutos.</p>
+                        </div>"
+                }), Encoding.UTF8, "application/json");
 
-                await smtp.SendMailAsync(mail);
+                var res = await client.SendAsync(req);
+                if (!res.IsSuccessStatusCode)
+                {
+                    var err = await res.Content.ReadAsStringAsync();
+                    _logger.LogError("Error enviando OTP con Brevo: {Error}", err);
+                    return StatusCode(502, new { message = "No se pudo enviar el correo de verificación." });
+                }
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "Error enviando OTP vía Gmail SMTP a {Email}", email);
+                _logger.LogError(ex, "Excepción enviando OTP vía Brevo a {Email}", email);
                 return StatusCode(502, new { message = "No se pudo enviar el correo de verificación." });
             }
         }
         else
         {
-            _logger.LogWarning("OTP generado para {Email} (sin SMTP configurado): {Code}", email, code);
+            _logger.LogWarning("OTP generado para {Email} (sin Brevo configurado): {Code}", email, code);
         }
 
         return Ok(new { message = "Código enviado a tu correo electrónico." });
