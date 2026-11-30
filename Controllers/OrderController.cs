@@ -3,6 +3,7 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using PortfolioApi.Data;
 using PortfolioApi.DTOs;
+using System.Security.Claims;
 
 namespace PortfolioApi.Controllers;
 
@@ -248,6 +249,58 @@ public class OrdersController : ControllerBase
             order.CreatedAt,
             itemDtos
         ));
+    }
+
+
+    // GET: api/orders/my-orders
+    // Solo Cliente logueado: devuelve su historial de compras con detalle de ítems y envío
+    [Authorize(Roles = "Customer")]
+    [HttpGet("my-orders")]
+    public async Task<ActionResult<IEnumerable<OrderDetailDto>>> GetMyOrders()
+    {
+        var customerIdStr = User.FindFirstValue(System.Security.Claims.ClaimTypes.NameIdentifier);
+        var email = User.FindFirstValue(System.Security.Claims.ClaimTypes.Email)?.ToLowerInvariant();
+        int.TryParse(customerIdStr, out var customerId);
+
+        var orders = await _context.Orders
+            .AsNoTracking()
+            .Include(o => o.Items)
+                .ThenInclude(i => i.Product)
+            .Where(o => (customerId > 0 && o.CustomerId == customerId) ||
+                        (!string.IsNullOrEmpty(email) && o.CustomerEmail == email))
+            .OrderByDescending(o => o.CreatedAt)
+            .ToListAsync();
+
+        var result = orders.Select(order => new OrderDetailDto(
+            order.Id,
+            order.CustomerFullName,
+            order.CustomerEmail,
+            order.CustomerPhone,
+            order.DniOrCuit,
+            order.TaxCondition,
+            order.Street,
+            order.StreetNumber,
+            order.FloorApartment,
+            order.PostalCode,
+            order.City,
+            order.Province,
+            order.ShippingCost,
+            order.TotalAmount,
+            order.PaymentMethod,
+            order.Status,
+            order.MercadoPagoPreferenceId,
+            order.MercadoPagoPaymentId,
+            order.CreatedAt,
+            order.Items.Select(i => new OrderItemDetailDto(
+                i.ProductId,
+                i.Product?.Name ?? $"Producto #{i.ProductId}",
+                i.Quantity,
+                i.UnitPrice,
+                i.Quantity * i.UnitPrice
+            ))
+        ));
+
+        return Ok(result);
     }
 
 }
