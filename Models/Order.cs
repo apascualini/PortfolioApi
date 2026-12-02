@@ -1,3 +1,4 @@
+using System.ComponentModel.DataAnnotations;
 using System.ComponentModel.DataAnnotations.Schema;
 
 namespace PortfolioApi.Models;
@@ -39,4 +40,13 @@ public class Order
 
     public int? CustomerId { get; set; }
     public Customer? Customer { get; set; }
+
+    [MaxLength(100)]
+    public string? ZipnovaShipmentId { get; set; }
+
+    [MaxLength(100)]
+    public string? TrackingNumber { get; set; }
+
+    [MaxLength(300)]
+    public string? TrackingUrl { get; set; }
 }

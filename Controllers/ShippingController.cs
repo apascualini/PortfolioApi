@@ -168,4 +168,82 @@ public class ShippingController : ControllerBase
 
         return Ok(fallback);
     }
+
+
+    [HttpPost("webhook")]
+    public async Task<IActionResult> ZipnovaWebhook([FromServices] PortfolioApi.Services.EmailService emailService)
+    {
+        using var reader = new StreamReader(Request.Body);
+        var rawBody = await reader.ReadToEndAsync();
+        _logger.LogInformation("Zipnova Webhook recibido: {Body}", rawBody);
+
+        if (string.IsNullOrWhiteSpace(rawBody))
+            return Ok(new { received = true });
+
+        try
+        {
+            using var doc = JsonDocument.Parse(rawBody);
+            var root = doc.RootElement;
+
+            // Zipnova suele enviar el objeto dentro de "data" o en la raíz
+            var data = root.TryGetProperty("data", out var dataProp) && dataProp.ValueKind == JsonValueKind.Object
+                ? dataProp
+                : root;
+
+            var shipmentId = data.TryGetProperty("id", out var idProp) ? idProp.ToString() : null;
+            var externalId = data.TryGetProperty("external_id", out var extProp) ? extProp.GetString() : null;
+            var status = data.TryGetProperty("status", out var stProp) ? stProp.GetString()?.ToLowerInvariant() : null;
+            var trackingNumber = data.TryGetProperty("tracking_number", out var trkProp) ? trkProp.GetString() : null;
+            var trackingUrl = data.TryGetProperty("tracking_url", out var urlProp) ? urlProp.GetString() : null;
+
+            if (string.IsNullOrEmpty(status))
+                return Ok(new { received = true });
+
+            // Buscamos la orden por ZipnovaShipmentId o por external_id (Order.Id)
+            Models.Order? order = null;
+            if (!string.IsNullOrEmpty(shipmentId))
+            {
+                order = await _context.Orders.FirstOrDefaultAsync(o => o.ZipnovaShipmentId == shipmentId);
+            }
+            if (order is null && int.TryParse(externalId, out var parsedOrderId))
+            {
+                order = await _context.Orders.FirstOrDefaultAsync(o => o.Id == parsedOrderId);
+            }
+
+            if (order is null)
+                return Ok(new { received = true });
+
+            if (!string.IsNullOrEmpty(shipmentId)) order.ZipnovaShipmentId = shipmentId;
+            if (!string.IsNullOrEmpty(trackingNumber)) order.TrackingNumber = trackingNumber;
+            if (!string.IsNullOrEmpty(trackingUrl)) order.TrackingUrl = trackingUrl;
+
+            // Mapear estados de Zipnova a los estados internos de la tienda
+            if (status is "in_transit" or "dispatched" or "picked_up" or "out_for_delivery")
+            {
+                bool justShipped = order.Status != "Shipped" && order.Status != "Delivered";
+                order.Status = "Shipped";
+                await _context.SaveChangesAsync();
+
+                if (justShipped)
+                    await emailService.SendOrderShippedEmailAsync(order);
+            }
+            else if (status is "delivered")
+            {
+                order.Status = "Delivered";
+                await _context.SaveChangesAsync();
+            }
+            else
+            {
+                await _context.SaveChangesAsync();
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Error procesando webhook de Zipnova");
+        }
+
+        // Siempre devolver 200 OK para evitar reintentos infinitos
+        return Ok(new { received = true });
+    }
+
 }
