@@ -128,11 +128,17 @@ public class EmailService
     public Task<bool> SendOrderShippedEmailAsync(Order order)
     {
         var frontendUrl = (_config["FrontendUrl"] ?? "https://vercel.app").TrimEnd('/');
+
+        var trackingHtml = !string.IsNullOrEmpty(order.TrackingNumber)
+            ? $"<p><strong>Código de seguimiento:</strong> {order.TrackingNumber} {(string.IsNullOrEmpty(order.TrackingUrl) ? "" : $"— <a href='{order.TrackingUrl}'>Seguir envío en el correo</a>")}</p>"
+            : "";
+
         var html = $@"
             <div style='font-family: Arial, sans-serif; max-width: 540px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 12px;'>
                 <h2 style='color: #0284c7; margin-top: 0;'>🚚 ¡Tu pedido #{order.Id} está en camino!</h2>
                 <p style='color: #475569;'>Hola <strong>{order.CustomerFullName}</strong>, te avisamos que tu compra ya fue despachada hacia tu domicilio:</p>
-                
+                {trackingHtml}
+
                 <div style='background: #f0f9ff; padding: 14px 16px; border-radius: 8px; font-size: 14px; color: #0369a1; margin: 16px 0;'>
                     <strong>Destino:</strong> {order.Street} {order.StreetNumber} {order.FloorApartment}, CP {order.PostalCode} ({order.City}, {order.Province})
                 </div>

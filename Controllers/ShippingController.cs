@@ -1,10 +1,12 @@
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using PortfolioApi.Data;
 using PortfolioApi.DTOs;
+using PortfolioApi.Services;
 
 namespace PortfolioApi.Controllers;
 
@@ -171,7 +173,7 @@ public class ShippingController : ControllerBase
 
 
     [HttpPost("webhook")]
-    public async Task<IActionResult> ZipnovaWebhook([FromServices] PortfolioApi.Services.EmailService emailService)
+    public async Task<IActionResult> ZipnovaWebhook([FromServices] EmailService emailService)
     {
         using var reader = new StreamReader(Request.Body);
         var rawBody = await reader.ReadToEndAsync();
@@ -245,5 +247,204 @@ public class ShippingController : ControllerBase
         // Siempre devolver 200 OK para evitar reintentos infinitos
         return Ok(new { received = true });
     }
+
+    // POST: api/shipping/create-label/{orderId}
+    [Authorize(Roles = "Admin")]
+    [HttpPost("create-label/{orderId:int}")]
+    public async Task<IActionResult> CreateZipnovaLabel(
+        int orderId,
+        [FromServices] EmailService emailService)
+    {
+        var order = await _context.Orders
+            .Include(o => o.Items)
+                .ThenInclude(i => i.Product)
+            .FirstOrDefaultAsync(o => o.Id == orderId);
+
+        if (order is null)
+            return NotFound(new { message = "Pedido no encontrado." });
+
+        if (!string.IsNullOrEmpty(order.ZipnovaShipmentId) && !string.IsNullOrEmpty(order.TrackingUrl))
+        {
+            return Ok(new
+            {
+                shipmentId = order.ZipnovaShipmentId,
+                trackingNumber = order.TrackingNumber,
+                labelUrl = order.TrackingUrl
+            });
+        }
+
+        var apiKey = _config["Zippin:ApiKey"];
+        var apiSecret = _config["Zippin:ApiSecret"];
+        var originId = _config["Zippin:OriginId"];
+
+        if (string.IsNullOrEmpty(apiKey) || string.IsNullOrEmpty(apiSecret) || string.IsNullOrEmpty(originId))
+            return BadRequest(new { message = "Faltan configurar las credenciales de Zipnova en el servidor." });
+
+        var digitsOnly = new string(order.PostalCode.Where(char.IsDigit).ToArray());
+        var packages = new List<object>();
+        decimal declaredValue = 0;
+
+        foreach (var item in order.Items)
+        {
+            var prod = item.Product;
+            declaredValue += item.UnitPrice * item.Quantity;
+
+            for (int i = 0; i < item.Quantity; i++)
+            {
+                packages.Add(new
+                {
+                    weight = Math.Max(100, prod?.WeightGrams ?? 500),
+                    height = Math.Max(1, prod?.HeightCm ?? 10),
+                    width = Math.Max(1, prod?.WidthCm ?? 15),
+                    length = Math.Max(1, prod?.LengthCm ?? 20),
+                    classification_id = 1
+                });
+            }
+        }
+
+        var client = _httpClientFactory.CreateClient();
+        var authBytes = Encoding.UTF8.GetBytes($"{apiKey}:{apiSecret}");
+        var authHeader = new AuthenticationHeaderValue("Basic", Convert.ToBase64String(authBytes));
+
+        // 1. Cotizar para obtener el rate_id / servicio vigente para este destino
+        var quoteUrl = string.Concat("https://", "api.", "zipnova.com.ar", "/v2/shipments/quote");
+        var basePayload = new Dictionary<string, object>
+        {
+            ["origin_id"] = int.Parse(originId),
+            ["declared_value"] = declaredValue,
+            ["items"] = packages,
+            ["destination"] = new
+            {
+                name = order.CustomerFullName,
+                street = order.Street,
+                street_number = order.StreetNumber,
+                street_extras = order.FloorApartment ?? "",
+                zipcode = digitsOnly,
+                city = order.City.Trim(),
+                state = order.Province.Trim(),
+                document = new string(order.DniOrCuit.Where(char.IsDigit).ToArray()),
+                email = order.CustomerEmail,
+                phone = order.CustomerPhone
+            }
+        };
+
+        if (int.TryParse(_config["Zippin:AccountId"], out var accId))
+            basePayload["account_id"] = accId;
+
+        using var quoteReq = new HttpRequestMessage(HttpMethod.Post, quoteUrl);
+        quoteReq.Headers.Authorization = authHeader;
+        quoteReq.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        quoteReq.Content = new StringContent(JsonSerializer.Serialize(basePayload), Encoding.UTF8, "application/json");
+
+        var quoteRes = await client.SendAsync(quoteReq);
+        var quoteJson = await quoteRes.Content.ReadAsStringAsync();
+
+        if (!quoteRes.IsSuccessStatusCode)
+        {
+            _logger.LogError("Error cotizando previo a crear etiqueta en Zipnova: {Body}", quoteJson);
+            return StatusCode(502, new { message = "Zipnova rechazó los datos de destino al cotizar." });
+        }
+
+        string? selectedServiceType = "standard_delivery";
+        int? selectedCarrierId = null;
+
+        using (var qDoc = JsonDocument.Parse(quoteJson))
+        {
+            if (qDoc.RootElement.TryGetProperty("results", out var results) &&
+                results.ValueKind == JsonValueKind.Array &&
+                results.GetArrayLength() > 0)
+            {
+                // Elegir la tarifa más económica disponible a domicilio
+                JsonElement? best = null;
+                decimal minPrice = decimal.MaxValue;
+
+                foreach (var r in results.EnumerateArray())
+                {
+                    var st = r.TryGetProperty("service_type", out var stProp) ? stProp.GetString() : "";
+                    if (st is not ("standard_delivery" or "express_delivery")) continue;
+
+                    decimal p = r.TryGetProperty("amounts", out var am) && am.TryGetProperty("price_incl_tax", out var pv)
+                        ? pv.GetDecimal()
+                        : decimal.MaxValue;
+
+                    if (p < minPrice)
+                    {
+                        minPrice = p;
+                        best = r;
+                    }
+                }
+
+                if (best.HasValue)
+                {
+                    selectedServiceType = best.Value.GetProperty("service_type").GetString();
+                    if (best.Value.TryGetProperty("carrier", out var cObj) && cObj.TryGetProperty("id", out var cId))
+                        selectedCarrierId = cId.GetInt32();
+                }
+            }
+        }
+
+        // 2. Crear el envío definitivo en Zipnova (POST /v2/shipments)
+        basePayload["external_id"] = order.Id.ToString();
+        basePayload["service_type"] = selectedServiceType ?? "standard_delivery";
+        if (selectedCarrierId.HasValue)
+            basePayload["carrier_id"] = selectedCarrierId.Value;
+
+        var createUrl = string.Concat("https://", "api.", "zipnova.com.ar", "/v2/shipments");
+        using var createReq = new HttpRequestMessage(HttpMethod.Post, createUrl);
+        createReq.Headers.Authorization = authHeader;
+        createReq.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        createReq.Content = new StringContent(JsonSerializer.Serialize(basePayload), Encoding.UTF8, "application/json");
+
+        var createRes = await client.SendAsync(createReq);
+        var createJson = await createRes.Content.ReadAsStringAsync();
+
+        if (!createRes.IsSuccessStatusCode)
+        {
+            _logger.LogError("Error creando envío en Zipnova: {Body}", createJson);
+            return StatusCode(502, new { message = "No se pudo generar la etiqueta en Zipnova.", detail = createJson });
+        }
+
+        using var cDoc = JsonDocument.Parse(createJson);
+        var root = cDoc.RootElement;
+
+        var shipmentId = root.TryGetProperty("id", out var sId) ? sId.ToString() : null;
+        var trackingNumber = root.TryGetProperty("tracking_number", out var tNum) ? tNum.GetString() : null;
+        var trackingUrl = root.TryGetProperty("tracking_url", out var tUrl) ? tUrl.GetString() : null;
+
+        string? labelBase64 = null;
+        if (!string.IsNullOrEmpty(shipmentId))
+        {
+            var docUrl = string.Concat("https://", "api.", "zipnova.com.ar", $"/v2/shipments/{shipmentId}/documentation?what=label&format=pdf");
+            using var docReq = new HttpRequestMessage(HttpMethod.Get, docUrl);
+            docReq.Headers.Authorization = authHeader;
+            docReq.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+
+            var docRes = await client.SendAsync(docReq);
+            if (docRes.IsSuccessStatusCode)
+            {
+                var docJson = await docRes.Content.ReadAsStringAsync();
+                using var dDoc = JsonDocument.Parse(docJson);
+                if (dDoc.RootElement.TryGetProperty("body", out var bodyProp))
+                    labelBase64 = bodyProp.GetString();
+            }
+        }
+
+        order.ZipnovaShipmentId = shipmentId;
+        order.TrackingNumber = trackingNumber;
+        order.TrackingUrl = trackingUrl;
+        order.Status = "Shipped";
+
+        await _context.SaveChangesAsync();
+        await emailService.SendOrderShippedEmailAsync(order);
+
+        return Ok(new
+        {
+            shipmentId,
+            trackingNumber,
+            labelBase64,
+            labelUrl = trackingUrl
+        });
+    }
+
 
 }
