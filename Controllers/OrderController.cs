@@ -313,4 +313,34 @@ public class OrdersController : ControllerBase
         return Ok(result);
     }
 
+
+    // DELETE: api/orders/my-orders/{id}
+    [Authorize(Roles = "Customer")]
+    [HttpDelete("my-orders/{id:int}")]
+    public async Task<IActionResult> DeleteMyPendingOrder(int id)
+    {
+        var customerIdStr = User.FindFirstValue(ClaimTypes.NameIdentifier);
+        var email = User.FindFirstValue(ClaimTypes.Email)?.ToLowerInvariant();
+        int.TryParse(customerIdStr, out var customerId);
+
+        var order = await _context.Orders
+            .Include(o => o.Items)
+            .FirstOrDefaultAsync(o => o.Id == id &&
+                ((customerId > 0 && o.CustomerId == customerId) ||
+                 (!string.IsNullOrEmpty(email) && o.CustomerEmail == email)));
+
+        if (order is null)
+            return NotFound(new { message = "Pedido no encontrado." });
+
+        if (order.Status != "Pending")
+            return BadRequest(new { message = "Solo se pueden eliminar pedidos que estén pendientes de pago." });
+
+        _context.OrderItems.RemoveRange(order.Items);
+        _context.Orders.Remove(order);
+        await _context.SaveChangesAsync();
+
+        return NoContent();
+    }
+
+
 }

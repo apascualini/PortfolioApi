@@ -329,5 +329,126 @@ public class CheckoutController : ControllerBase
         }
     }
 
+    // POST: api/checkout/retry/{orderId}
+    [Authorize(Roles = "Customer")]
+    [HttpPost("retry/{orderId:int}")]
+    public async Task<ActionResult<CheckoutResponse>> RetryPayment(int orderId)
+    {
+        var customerIdStr = User.FindFirstValue(ClaimTypes.NameIdentifier);
+        var email = User.FindFirstValue(ClaimTypes.Email)?.ToLowerInvariant();
+        int.TryParse(customerIdStr, out var customerId);
+
+        var order = await _context.Orders
+            .Include(o => o.Items)
+                .ThenInclude(i => i.Product)
+            .FirstOrDefaultAsync(o => o.Id == orderId &&
+                ((customerId > 0 && o.CustomerId == customerId) ||
+                 (!string.IsNullOrEmpty(email) && o.CustomerEmail == email)));
+
+        if (order is null)
+            return NotFound(new { message = "Pedido no encontrado." });
+
+        if (order.Status != "Pending")
+            return BadRequest(new { message = "Solo se pueden pagar pedidos en estado pendiente." });
+
+        // Validar que siga habiendo stock disponible antes de mandar a pagar
+        foreach (var item in order.Items)
+        {
+            if (item.Product is null || !item.Product.IsActive || item.Product.Stock < item.Quantity)
+                return BadRequest(new { message = $"Sin stock suficiente para {item.Product?.Name ?? "un producto"}." });
+        }
+
+        var accessToken = _config["MercadoPago:AccessToken"]
+            ?? throw new InvalidOperationException("MercadoPago:AccessToken is missing.");
+
+        var client = _httpClientFactory.CreateClient();
+
+        // 1. Si ya existe una orden en Mercado Pago, intentamos recuperar su checkout_url vigente
+        if (!string.IsNullOrEmpty(order.MercadoPagoPreferenceId))
+        {
+            var getUrl = string.Concat("https://", "api.", "mercadopago.com", "/v1/orders/", order.MercadoPagoPreferenceId);
+            using var getReq = new HttpRequestMessage(HttpMethod.Get, getUrl);
+            getReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
+
+            var getRes = await client.SendAsync(getReq);
+            if (getRes.IsSuccessStatusCode)
+            {
+                var getJson = await getRes.Content.ReadAsStringAsync();
+                using var doc = JsonDocument.Parse(getJson);
+                var status = doc.RootElement.GetProperty("status").GetString();
+
+                if (status is "created" or "action_required" or "pending" &&
+                    doc.RootElement.TryGetProperty("checkout_url", out var urlProp) &&
+                    !string.IsNullOrEmpty(urlProp.GetString()))
+                {
+                    return Ok(new CheckoutResponse(order.Id, order.MercadoPagoPreferenceId, urlProp.GetString()!));
+                }
+            }
+        }
+
+        // 2. Si no tenía URL o expiró, creamos una nueva orden en Mercado Pago para este mismo pedido
+        var safeFrontendUrl = (_config["FrontendUrl"] ?? "https://vercel.app").TrimEnd('/');
+
+        var mpItems = order.Items.Select(i => new
+        {
+            id = i.ProductId.ToString(),
+            title = i.Product?.Name ?? $"Producto #{i.ProductId}",
+            quantity = i.Quantity,
+            unit_price = i.UnitPrice.ToString("F2", CultureInfo.InvariantCulture)
+        }).ToList();
+
+        if (order.ShippingCost > 0)
+        {
+            mpItems.Add(new
+            {
+                id = "SHIPPING",
+                title = $"Envío ({order.Province})",
+                quantity = 1,
+                unit_price = order.ShippingCost.ToString("F2", CultureInfo.InvariantCulture)
+            });
+        }
+
+        var mpPayload = new
+        {
+            type = "online",
+            processing_mode = "manual",
+            total_amount = order.TotalAmount.ToString("F2", CultureInfo.InvariantCulture),
+            external_reference = order.Id.ToString(),
+            description = $"Pedido #{order.Id}",
+            payer = new { email = order.CustomerEmail },
+            items = mpItems,
+            config = new
+            {
+                online = new
+                {
+                    success_url = $"{safeFrontendUrl}/checkout/success?orderId={order.Id}",
+                    failure_url = $"{safeFrontendUrl}/checkout/failure?orderId={order.Id}",
+                    pending_url = $"{safeFrontendUrl}/checkout/pending?orderId={order.Id}",
+                    auto_return = "approved"
+                }
+            }
+        };
+
+        var postUrl = string.Concat("https://", "api.", "mercadopago.com", "/v1/orders");
+        using var postReq = new HttpRequestMessage(HttpMethod.Post, postUrl);
+        postReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
+        postReq.Headers.Add("X-Idempotency-Key", Guid.NewGuid().ToString());
+        postReq.Content = new StringContent(JsonSerializer.Serialize(mpPayload), Encoding.UTF8, "application/json");
+
+        var postRes = await client.SendAsync(postReq);
+        var postJson = await postRes.Content.ReadAsStringAsync();
+
+        if (!postRes.IsSuccessStatusCode)
+            return StatusCode(502, new { message = "No se pudo generar el enlace de pago en Mercado Pago." });
+
+        using var createdDoc = JsonDocument.Parse(postJson);
+        order.MercadoPagoPreferenceId = createdDoc.RootElement.GetProperty("id").GetString();
+        var newCheckoutUrl = createdDoc.RootElement.GetProperty("checkout_url").GetString()!;
+
+        await _context.SaveChangesAsync();
+
+        return Ok(new CheckoutResponse(order.Id, order.MercadoPagoPaymentId?? "", newCheckoutUrl));
+    }
+
 
 }
