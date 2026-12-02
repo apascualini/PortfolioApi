@@ -18,4 +18,11 @@ public class Product
 
     public int CategoryId { get; set; }
     public Category? Category { get; set; }
+
+    // Dimensiones para cotización logística (Zippin)
+    public int WeightGrams { get; set; } = 500;   // Ej: 500g por defecto
+    public int HeightCm { get; set; } = 10;
+    public int WidthCm { get; set; } = 15;
+    public int LengthCm { get; set; } = 20;
+
 }
