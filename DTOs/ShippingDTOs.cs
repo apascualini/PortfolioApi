@@ -7,6 +7,12 @@ public class ShippingQuoteRequest
     [Required, MaxLength(15)]
     public string PostalCode { get; set; } = string.Empty;
 
+    [Required, MaxLength(100)]
+    public string City { get; set; } = string.Empty;
+
+    [Required, MaxLength(100)]
+    public string Province { get; set; } = string.Empty;
+
     [Required, MinLength(1)]
     public List<CartItemRequest> Items { get; set; } = new();
 }

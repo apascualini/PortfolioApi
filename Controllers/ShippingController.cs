@@ -92,7 +92,9 @@ public class ShippingController : ControllerBase
                     items = packages,
                     destination = new
                     {
-                        zipcode = digitsOnly
+                        zipcode = digitsOnly,
+                        city = request.City.Trim(),
+                        state = request.Province.Trim()
                     }
                 };
 
